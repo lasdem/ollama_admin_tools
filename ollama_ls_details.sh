@@ -70,7 +70,7 @@ for line in "${model_lines[@]}"; do
     # --keepalive ensures the model stays in memory after the command finishes.
     # We add '< /dev/null' as a final, explicit safeguard to prevent it
     # from reading any input.
-    ollama run "$name" " " --keepalive 1m --nowordwrap > /dev/null 2>&1 < /dev/null
+    ollama run "$name" " " --keepalive 5s --nowordwrap > /dev/null 2>&1 < /dev/null
 
     # Since the command above completed, the model is guaranteed to be loaded.
     ps_info=$(ollama ps | grep "$id")
