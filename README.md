@@ -29,6 +29,46 @@ Ollama per default limits context size for models and with this utility you can 
 - Single model or batch mode operation
 - Support for international number formats
 
+### 3. Ollama Detailed List printer (ollama_ls_details.sh)
+
+A utility script to display a detailed list of Ollama models.
+It provides information such as architecture, parameters, quantization,
+disk size, maximum context length, used context length, VRAM usage, and processor.
+It supports filtering by regex patterns, quick mode, caching, and interactive UI.
+
+**Features:**
+- Detailed model information
+   - NAME - Name of the model
+   - ID - Unique identifier from ollama
+   - ARCH - Architecture of the model (e.g., qwen2, qwen3, etc.)
+   - PARAMS - Number of parameters (e.g., 7B, 13B, 70B)
+   - QUANT - Quantization type (e.g., Q4_K_M, Q8_0, F16)
+   - DISK - Disk size of the model
+   - CTX(MAX) - Maximum context length of the model
+   - CTX(USED) - measured size of the context with current settings
+   - VRAM - measured VRAM/RAM usage with current settings
+   - PROCESSOR - measured model fit into GPU or CPU (eg. 100% GPU, 64%/36% CPU/GPU)
+- Regex filtering
+- Quick mode for fast limited output (excluding CTX(USED), VRAM, PROCESSOR)
+- Caching for improved performance
+- Interactive UI with animations for progress
+- Exportable to CSV format
+
+```bash
+USAGE:
+  ./ollama_ls_details.sh [OPTIONS] [PATTERN]
+
+OPTIONS:
+  -p, --pattern <regex>   Filter models by a regular expression.
+  --quick                 Quick mode. Skips the slow VRAM/PROCESSOR loading.
+  --no-progress           Disable the interactive UI and animations.
+  --no-cache              Force a fresh run, ignoring and not writing to the cache.
+  -h, --help              Display this help menu and exit.
+
+ARGUMENTS:
+  [PATTERN]               (Optional) A regex pattern to filter models.
+```
+
 ## Requirements
 - Linux operating system
 - Ollama installed and configured

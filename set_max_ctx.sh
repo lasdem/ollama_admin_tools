@@ -19,30 +19,29 @@ OUTPUT_NAME=""
 
 # --- Helper function for usage instructions ---
 usage() {
-    echo "ℹ️  Usage: $0 [-y] [-f] [-a | -o <new_name>] [-m <size> | -s <size>] [model_name]"
-    echo
-    echo "Modes:"
-    echo "  Batch Mode:   If [model_name] is omitted, the script checks all models."
-    echo "  Single Mode:  If [model_name] is provided, only that model is processed."
-    echo
-    echo "Naming Options:"
-    echo "  (default)          Overwrite the existing model tag."
-    echo "  -a, --auto-name    Create a new model with an auto-generated tag (e.g., model:128k_num_ctx)."
-    echo "  -o, --output-name  Create a new model with a specific custom name (single mode only)."
-    echo "                     (Options -a and -o are mutually exclusive)"
-    echo
-    echo "Context Options:"
-    echo "  -m, --max-ctx      (Optional) Set a MAXIMUM context size to act as a cap."
-    echo "  -s, --set-ctx      (Optional) Set a SPECIFIC context size."
-    echo "                     (Options -m and -s are mutually exclusive)"
-    echo
-    echo "Other Options:"
-    echo "  -y, --yes          Automatically confirm all changes without prompting."
-    echo "  -f, --force        Force update even if a 'num_ctx' is already set."
-    echo "  -h, --help         Display this help message and exit."
-    echo
-    echo "Size Formats: Numbers (e.g., 8192), k/K (e.g., 8k), M/M (e.g., 1M) are supported."
-    exit 1
+cat << EOF
+ℹ️  Usage: $0 [-y] [-f] [-a | -o <new_name>] [-m <size> | -s <size>] [model_name]
+Modes:
+  Batch Mode:   If [model_name] is omitted, the script checks all models.
+  Single Mode:  If [model_name] is provided, only that model is processed.
+
+Naming Options:
+  (default)          Overwrite the existing model tag.
+  -a, --auto-name    Create a new model with an auto-generated tag (e.g., model:128k_num_ctx).
+  -o, --output-name  Create a new model with a specific custom name (single mode only).
+                     (Options -a and -o are mutually exclusive)
+Context Options:
+  -m, --max-ctx      (Optional) Set a MAXIMUM context size to act as a cap.
+  -s, --set-ctx      (Optional) Set a SPECIFIC context size.
+                     (Options -m and -s are mutually exclusive)
+Other Options:
+  -y, --yes          Automatically confirm all changes without prompting.
+  -f, --force        Force update even if a 'num_ctx' is already set.
+  -h, --help         Display this help message and exit.
+
+Size Formats: Numbers (e.g., 8192), k/K (e.g., 8k), M/M (e.g., 1M) are supported.
+EOF
+exit 1
 }
 
 # --- Helper function to parse human-readable sizes like "128k" or "1M" ---

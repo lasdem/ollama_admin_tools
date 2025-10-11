@@ -20,7 +20,7 @@ cat << EOF
 A utility script to display a detailed list of Ollama models.
 
 USAGE:
-  ./ollama_ls_details.sh [OPTIONS] [PATTERN]
+  $0 [OPTIONS] [PATTERN]
 
 OPTIONS:
   -p, --pattern <regex>   Filter models by a regular expression.
