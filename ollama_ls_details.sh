@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ---
-# ollama_ls_details.sh - v5.5 (Final)
+# ollama_ls_details.sh - v5.6 (Updated)
 #
 # A utility script to display a detailed list of Ollama models.
 # It provides information such as architecture, parameters, quantization,
@@ -148,7 +148,8 @@ if ! $QUICK_MODE; then
             ps_info=""; for _ in {1..10}; do ps_info=$(ollama ps | grep "$id"); if [ -n "$ps_info" ]; then break; fi; sleep 0.1; done
             vram="-"; processor="-"; used_context="-"; if [ -n "$ps_info" ]; then vram=$(echo "$ps_info" | awk '{print $3, $4}'); processor=$(echo "$ps_info" | awk '{print $5, $6}'); used_context=$(echo "$ps_info" | awk '{print $7}'); fi
             vrams[$i]="$vram"; processors[$i]="$processor"; used_contexts[$i]="$used_context"; load_sources[$i]="live"
-            if $USE_CACHE; then
+            
+            if $USE_CACHE && ! [[ "$vram" == "-" && "$processor" == "-" && "$used_context" == "-" ]]; then
                 cache_entry="$fingerprint:$vram:$processor:$used_context"; temp_cache_file="${CACHE_FILE_PATH}.tmp"
                 grep -v "^$fingerprint:" "$CACHE_FILE_PATH" > "$temp_cache_file"; echo "$cache_entry" >> "$temp_cache_file"; mv "$temp_cache_file" "$CACHE_FILE_PATH"
             fi
