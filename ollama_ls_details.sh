@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ---
-# ollama_ls_details.sh - v5.6 (Updated)
+# ollama_ls_details.sh - v5.7 (Fixed Multimodal Support)
 #
 # A utility script to display a detailed list of Ollama models.
 # It provides information such as architecture, parameters, quantization,
@@ -93,10 +93,13 @@ for line in "${model_lines[@]}"; do
     read -r name id disk_size unit_disk _ <<< "$line"
     names+=("$name"); ids+=("$id"); disk="${disk_size} ${unit_disk}"; disks+=("$disk")
     model_details=$(ollama show "$name" 2>/dev/null)
-    arch=$(echo "$model_details" | awk '/^    architecture/ {print $2}'); archs+=("${arch:-"-"}")
-    param=$(echo "$model_details" | awk '/^    parameters/ {print $2}'); params+=("${param:-"-"}")
-    quant=$(echo "$model_details" | awk '/^    quantization/ {print $2}'); quants+=("${quant:-"-"}")
-    max_context=$(echo "$model_details" | awk '/^    context length/ {print $NF}'); max_contexts+=("${max_context:-"-"}")
+    
+    # FIX APPLIED HERE: Added '; exit' to awk commands to handle multimodal models
+    arch=$(echo "$model_details" | awk '/^    architecture/ {print $2; exit}'); archs+=("${arch:-"-"}")
+    param=$(echo "$model_details" | awk '/^    parameters/ {print $2; exit}'); params+=("${param:-"-"}")
+    quant=$(echo "$model_details" | awk '/^    quantization/ {print $2; exit}'); quants+=("${quant:-"-"}")
+    max_context=$(echo "$model_details" | awk '/^    context length/ {print $NF; exit}'); max_contexts+=("${max_context:-"-"}")
+    
     used_contexts+=("-"); vrams+=("-"); processors+=("-"); load_sources+=("pending")
 
     if (( ${#name} > max_name_len )); then max_name_len=${#name}; fi
