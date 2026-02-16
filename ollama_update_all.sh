@@ -7,14 +7,25 @@
 # ==============================================================================
 
 TEMP_MODELFILE=$(mktemp)
-trap 'rm -f "$TEMP_MODELFILE"' EXIT
 
 echo "--- Building Dependency Tree... ---"
 
 # 1. Create a temporary associative array emulation using a file
 # We store "SHORT_HASH  MODEL_NAME" in a list for lookup later.
 ID_MAP_FILE=$(mktemp)
+trap 'rm -f "$TEMP_MODELFILE" "$ID_MAP_FILE" "$PROPS_MAP_FILE"' EXIT
 ollama list | awk 'NR>1 {print $2, $1}' > "$ID_MAP_FILE"
+
+# 2. Build properties map: "arch:params:quant model_name" for fingerprint fallback when hash link is broken
+PROPS_MAP_FILE=$(mktemp)
+while read -r m; do
+    [ -z "$m" ] && continue
+    details=$(ollama show "$m" 2>/dev/null)
+    arch=$(echo "$details" | awk '/^    architecture/ {print $2; exit}')
+    params=$(echo "$details" | awk '/^    parameters/ {print $2; exit}')
+    quant=$(echo "$details" | awk '/^    quantization/ {print $2; exit}')
+    printf "%s:%s:%s %s\n" "$arch" "$params" "$quant" "$m"
+done < <(ollama list | awk 'NR>1 {print $1}') > "$PROPS_MAP_FILE"
 
 # Function to look up a model name by its Hash (ID)
 find_model_by_hash() {
@@ -27,14 +38,42 @@ find_model_by_hash() {
     echo "$result"
 }
 
+# Fallback: find parent by matching architecture, parameters, quantization (works when blob hash changed after parent update)
+find_model_by_fingerprint() {
+    local custom_name="$1"
+    local details arch params quant fingerprint base_name m
+    details=$(ollama show "$custom_name" 2>/dev/null)
+    arch=$(echo "$details" | awk '/^    architecture/ {print $2; exit}')
+    params=$(echo "$details" | awk '/^    parameters/ {print $2; exit}')
+    quant=$(echo "$details" | awk '/^    quantization/ {print $2; exit}')
+    fingerprint="${arch}:${params}:${quant}"
+    base_name="${custom_name%%:*}"
+    # Candidates: same fingerprint, exclude self and other *_num_ctx derivatives
+    local same_base="" other=""
+    while read -r m; do
+        [ -z "$m" ] || [ "$m" = "$custom_name" ] && continue
+        [[ "$m" == *"_num_ctx"* ]] && continue
+        if [[ "${m%%:*}" == "$base_name" ]]; then
+            [ -z "$same_base" ] && same_base="$m"
+        else
+            [ -z "$other" ] && other="$m"
+        fi
+    done < <(grep "^${fingerprint} " "$PROPS_MAP_FILE" 2>/dev/null | awk '{print $2}')
+    if [ -n "$same_base" ]; then
+        echo "$same_base"
+    elif [ -n "$other" ]; then
+        echo "$other"
+    fi
+}
+
 # ------------------------------------------------------------------------------
 
 ollama list | awk 'NR>1 {print $1}' | while read -r model_name; do
   echo "======================================================"
   echo "Processing: $model_name"
 
-  # Capture existing config (Params, Template, System) - exclude FROM
-  EXISTING_CONFIG=$(ollama show --modelfile "$model_name" | grep -vE "^FROM|^#")
+  # Capture only PARAMETER lines (user overrides). Do not capture TEMPLATE/SYSTEM/etc. to avoid template parse errors.
+  EXISTING_PARAMS=$(ollama show --modelfile "$model_name" | grep "^PARAMETER")
   
   # Check if it's a standard model first
   echo "• Checking registry status..."
@@ -43,11 +82,11 @@ ollama list | awk 'NR>1 {print $1}' | while read -r model_name; do
     # --- STANDARD MODEL ---
     echo "✓ Standard model updated."
     
-    # If we had custom params (like a tweaked standard model), restore them
-    if [ -n "$EXISTING_CONFIG" ]; then
+    # If we had custom PARAMETER overrides, restore only those
+    if [ -n "$EXISTING_PARAMS" ]; then
         echo "• Restoring local config overrides..."
         echo "FROM $model_name" > "$TEMP_MODELFILE"
-        echo "$EXISTING_CONFIG" >> "$TEMP_MODELFILE"
+        echo "$EXISTING_PARAMS" >> "$TEMP_MODELFILE"
         ollama create "$model_name" -f "$TEMP_MODELFILE"
     fi
 
@@ -68,8 +107,13 @@ ollama list | awk 'NR>1 {print $1}' | while read -r model_name; do
         FROM_HASH=$(echo "$RAW_FROM" | awk '{print $2}')
     fi
 
-    # 3. Find which installed model owns this Hash
+    # 3. Find which installed model owns this Hash (primary)
     PARENT_MODEL=$(find_model_by_hash "$FROM_HASH")
+    # 4. If hash link is broken (e.g. parent was updated), try fingerprint match (arch+params+quant)
+    if [ -z "$PARENT_MODEL" ]; then
+        PARENT_MODEL=$(find_model_by_fingerprint "$model_name")
+        [ -n "$PARENT_MODEL" ] && echo "✓ Parent detected by fingerprint (arch/params/quant): $PARENT_MODEL"
+    fi
 
     if [ -n "$PARENT_MODEL" ]; then
         echo "✓ Auto-detected Base Model: $PARENT_MODEL"
@@ -78,7 +122,7 @@ ollama list | awk 'NR>1 {print $1}' | while read -r model_name; do
         if ollama pull "$PARENT_MODEL"; then
             echo "• Rebuilding $model_name..."
             echo "FROM $PARENT_MODEL" > "$TEMP_MODELFILE"
-            echo "$EXISTING_CONFIG" >> "$TEMP_MODELFILE"
+            echo "$EXISTING_PARAMS" >> "$TEMP_MODELFILE"
             ollama create "$model_name" -f "$TEMP_MODELFILE"
             echo "✓ Success."
         else
@@ -94,6 +138,4 @@ ollama list | awk 'NR>1 {print $1}' | while read -r model_name; do
   echo ""
 done
 
-# Cleanup
-rm -f "$ID_MAP_FILE"
 echo "--- All operations complete. ---"

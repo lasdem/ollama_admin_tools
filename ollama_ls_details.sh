@@ -24,6 +24,8 @@ USAGE:
 
 OPTIONS:
   -p, --pattern <regex>   Filter models by a regular expression.
+  -s, --sort <COLUMN>     Sort by column: NAME, ARCH, PARAMS, QUANT, DISK, CTX, VRAM, PROCESSOR.
+  --reverse               Reverse sort order (default: ascending).
   --quick                 Quick mode. Skips the slow VRAM/PROCESSOR loading.
   --no-progress           Disable the interactive UI and animations.
   --no-cache              Force a fresh run, ignoring and not writing to the cache.
@@ -38,11 +40,15 @@ EOF
 INTERACTIVE_MODE=true
 USE_CACHE=true
 QUICK_MODE=false
+SORT_COL=""
+SORT_REVERSE=false
 PATTERN=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) show_help; exit 0 ;;
     -p|--pattern) PATTERN="$2"; shift 2 ;;
+    -s|--sort) SORT_COL="$2"; shift 2 ;;
+    --reverse) SORT_REVERSE=true; shift ;;
     --quick) QUICK_MODE=true; shift ;;
     --no-progress) INTERACTIVE_MODE=false; shift ;;
     --no-cache) USE_CACHE=false; shift ;;
@@ -50,6 +56,13 @@ while [[ $# -gt 0 ]]; do
     *) if [ -n "$PATTERN" ]; then echo "Error: Only one pattern can be specified." >&2; echo >&2; show_help; exit 1; fi; PATTERN="$1"; shift ;;
   esac
 done
+# Validate sort column if provided
+if [ -n "$SORT_COL" ]; then
+  case "${SORT_COL^^}" in
+    NAME|ARCH|PARAMS|QUANT|DISK|CTX|VRAM|PROCESSOR) SORT_COL="${SORT_COL^^}" ;;
+    *) echo "Error: Invalid --sort column '$SORT_COL'. Use: NAME, ARCH, PARAMS, QUANT, DISK, CTX, VRAM, PROCESSOR." >&2; exit 1 ;;
+  esac
+fi
 
 # --- Color and Style Definitions ---
 BOLD=$(tput bold)
@@ -76,6 +89,24 @@ function print_progress_bar() {
     local filled_len=$((percentage * 40 / 100)); local empty_len=$((40 - filled_len))
     local filled_bar=$(printf "%${filled_len}s" | tr ' ' '#'); local empty_bar=$(printf "%${empty_len}s" | tr ' ' '-')
     tput cr && tput el; printf "${GREEN}Progress: [%s%s] %d%% (%d/%d)${RESET}" "$filled_bar" "$empty_bar" "$percentage" "$current" "$total"
+}
+
+# Normalize value for sorting: output a string that sorts correctly (numeric columns zero-padded)
+get_sort_key() {
+    local col="$1"
+    local i="$2"
+    local val num bytes
+    case "$col" in
+        NAME)      echo "${names[$i]}" ;;
+        ARCH)     echo "${archs[$i]}" ;;
+        PARAMS)   val="${params[$i]}"; num=$(echo "$val" | sed 's/B//' | awk '{printf "%.0f", $1*1000000000}'); printf "%020d" "${num:-0}" ;;
+        QUANT)    echo "${quants[$i]}" ;;
+        DISK)     val="${disks[$i]}"; bytes=$(echo "$val" | awk '{if($2~/GB|GiB/) printf "%.0f", $1*1024*1024*1024; else if($2~/MB|MiB/) printf "%.0f", $1*1024*1024; else if($2~/KB|KiB/) printf "%.0f", $1*1024; else print 0}'); printf "%020d" "${bytes:-0}" ;;
+        CTX)      val="${max_contexts[$i]}"; printf "%020d" "${val:-0}" ;;
+        VRAM)     val="${vrams[$i]}"; bytes=$(echo "$val" | awk '{if($2~/GB|GiB/) printf "%.0f", $1*1024*1024*1024; else if($2~/MB|MiB/) printf "%.0f", $1*1024*1024; else if($2~/KB|KiB/) printf "%.0f", $1*1024; else print 0}'); printf "%020d" "${bytes:-0}" ;;
+        PROCESSOR) echo "${processors[$i]}" ;;
+        *)        echo "" ;;
+    esac
 }
 
 # --- Main Logic ---
@@ -171,12 +202,24 @@ if ! $QUICK_MODE; then
     done
 fi
 
+# --- Build sorted index order for Phase 2 ---
+declare -a sorted_indices
+if [ -n "$SORT_COL" ]; then
+    while read -r idx; do sorted_indices+=("$idx"); done < <(
+        for i in "${!names[@]}"; do
+            printf "%s\t%d\n" "$(get_sort_key "$SORT_COL" "$i")" "$i"
+        done | sort -t$'\t' -k1,1 $([ "$SORT_REVERSE" = true ] && echo -r) | cut -f2
+    )
+else
+    sorted_indices=("${!names[@]}")
+fi
+
 # --- Phase 2: Final Render ---
 if $INTERACTIVE_MODE; then
     if $QUICK_MODE; then
         # In interactive quick mode, we need to print the table now
         printf "${BOLD}${YELLOW}%-*s %-*s %-*s %-*s %-*s %-*s %-*s${RESET}\n" "$max_name_len" "NAME" "$max_id_len" "ID" "$max_arch_len" "ARCH" "$max_params_len" "PARAMS" "$max_quant_len" "QUANT" "$max_disk_len" "DISK" "$max_context_len" "CTX(MAX)"
-        for i in "${!names[@]}"; do
+        for i in "${sorted_indices[@]}"; do
              printf "${BLUE}${BOLD}%-*s${RESET} %-*s %-*s %-*s %-*s %-*s %-*s\n" "$max_name_len" "${names[$i]}" "$max_id_len" "${ids[$i]}" "$max_arch_len" "${archs[$i]}" "$max_params_len" "${params[$i]}" "$max_quant_len" "${quants[$i]}" "$max_disk_len" "${disks[$i]}" "$max_context_len" "${max_contexts[$i]}"
         done
     else
@@ -190,7 +233,7 @@ else
         printf "${BOLD}${YELLOW}%-*s %-*s %-*s %-*s %-*s %-*s %-*s %-10s %-10s %-15s${RESET}\n" "$max_name_len" "NAME" "$max_id_len" "ID" "$max_arch_len" "ARCH" "$max_params_len" "PARAMS" "$max_quant_len" "QUANT" "$max_disk_len" "DISK" "$max_context_len" "CTX(MAX)" "CTX(USED)" "VRAM" "PROCESSOR"
     fi
 
-    for i in "${!names[@]}"; do
+    for i in "${sorted_indices[@]}"; do
         vram_padded=$(printf "%-10s" "${vrams[$i]}"); proc_padded=$(printf "%-15s" "${processors[$i]}"); used_ctx_padded=$(printf "%-10s" "${used_contexts[$i]}")
         vram_colored="$vram_padded"; processor_colored="$proc_padded"; used_ctx_colored="$used_ctx_padded"
         if [[ ${load_sources[$i]} == "cached" ]]; then vram_colored="${CACHED_COLOR}${vram_padded}${RESET}"; processor_colored="${CACHED_COLOR}${proc_padded}${RESET}"; used_ctx_colored="${CACHED_COLOR}${used_ctx_padded}${RESET}";

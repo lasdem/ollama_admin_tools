@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==============================================================================
-# set_max_ctx.sh
+# ollama_set_ctx.sh
 #
 # A powerful utility to manage the 'num_ctx' parameter for Ollama models.
 # It can overwrite existing models or create new, correctly-sized ones.
