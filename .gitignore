@@ -1,3 +1,4 @@
 temp_*
 *.cache
 *_backups_*
+.cursor/
