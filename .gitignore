@@ -1,4 +1,12 @@
 temp_*
-*.cache
 *_backups_*
 .cursor/
+
+# Measurement caches, including the host-scoped files and any .backup or
+# .migrated copies made when the format changed.
+*.cache
+*.cache.*
+
+# Proxy credentials. These must never be committed.
+.ollama_proxy_key
+proxy_key

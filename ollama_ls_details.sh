@@ -1,18 +1,35 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # ---
-# ollama_ls_details.sh - v5.7 (Fixed Multimodal Support)
+# ollama_ls_details.sh - v6.0
 #
-# A utility script to display a detailed list of Ollama models.
-# It provides information such as architecture, parameters, quantization,
-# disk size, maximum context length, used context length, VRAM usage, and processor.
-# It supports filtering by regex patterns, quick mode, caching, and interactive UI.
+# A utility script to display a detailed list of Ollama models: architecture,
+# parameters, quantization, disk size, maximum and in-use context length,
+# VRAM usage and processor placement.
+#
+# All model data is read from the Ollama HTTP API. Static metadata comes from a
+# single /api/tags request; VRAM and in-use context are measured by loading a
+# model via /api/generate with an empty prompt (which generates no tokens) and
+# then reading /api/ps.
+#
+# On a shared server the measurable values reflect the whole server's state, so
+# a model already resident is reported as observed rather than measured, and is
+# never loaded or evicted by this script.
 # ---
+
+set -uo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)
+if [[ ! -f "${SCRIPT_DIR}/ollama_common.sh" ]]; then
+    printf 'Error: required file %s/ollama_common.sh is missing.\n' "$SCRIPT_DIR" >&2
+    exit 2
+fi
+# shellcheck source=ollama_common.sh
+source "${SCRIPT_DIR}/ollama_common.sh"
 
 # --- User Configuration ---
-SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
-CACHE_FILE_PATH="${SCRIPT_DIR}/ollama_details.cache"
 KEEPALIVE_DURATION="5s"
+LOAD_TIMEOUT=300
 
 # --- Help Menu Function ---
 show_help() {
@@ -23,16 +40,33 @@ USAGE:
   $0 [OPTIONS] [PATTERN]
 
 OPTIONS:
-  -p, --pattern <regex>   Filter models by a regular expression.
-  -s, --sort <COLUMN>     Sort by column: NAME, ARCH, PARAMS, QUANT, DISK, CTX, VRAM, PROCESSOR.
-  --reverse               Reverse sort order (default: ascending).
-  --quick                 Quick mode. Skips the slow VRAM/PROCESSOR loading.
-  --no-progress           Disable the interactive UI and animations.
-  --no-cache              Force a fresh run, ignoring and not writing to the cache.
+  -p, --pattern <regex>   Filter models by extended regular expression (matched
+                          against the model name).
+  -s, --sort <COLUMN>     Sort by column: NAME, ARCH, PARAMS, QUANT, DISK, CTX,
+                          VRAM, PROCESSOR. Default order is newest first.
+  --reverse               Reverse the sort order.
+  --quick                 Skip loading models. Cached and already-resident
+                          values are still shown.
+  --timeout <seconds>     Maximum time to wait for one model to load
+                          (default: ${LOAD_TIMEOUT}).
+  --no-progress           Disable the interactive display and animations.
+  --no-cache              Ignore the cache and do not write to it.
+  --prune-cache           Remove cache entries for models that are no longer
+                          installed, then exit.
+  --clear-cache           Delete the cache for this server, then exit.
   -h, --help              Display this help menu and exit.
 
 ARGUMENTS:
-  [PATTERN]               (Optional) A regex pattern to filter models.
+  [PATTERN]               (Optional) Same as --pattern.
+
+COLUMNS:
+  CTX(USED), VRAM and PROCESSOR are colour-coded by origin: measured by this
+  run, observed as already loaded, or restored from cache. AGE gives the age of
+  a cached measurement.
+
+EXIT CODES:
+  0 success, 1 usage error, 2 missing dependency, 3 server unreachable,
+  4 one or more models could not be measured.
 EOF
 }
 
@@ -43,212 +77,581 @@ QUICK_MODE=false
 SORT_COL=""
 SORT_REVERSE=false
 PATTERN=""
+PRUNE_CACHE=false
+CLEAR_CACHE=false
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) show_help; exit 0 ;;
-    -p|--pattern) PATTERN="$2"; shift 2 ;;
-    -s|--sort) SORT_COL="$2"; shift 2 ;;
+    -h|--help) show_help; exit "$OLLAMA_EXIT_OK" ;;
+    -p|--pattern) need_arg "$1" $#; PATTERN="$2"; shift 2 ;;
+    -s|--sort) need_arg "$1" $#; SORT_COL="$2"; shift 2 ;;
+    --timeout) need_arg "$1" $#; LOAD_TIMEOUT="$2"; shift 2 ;;
     --reverse) SORT_REVERSE=true; shift ;;
     --quick) QUICK_MODE=true; shift ;;
     --no-progress) INTERACTIVE_MODE=false; shift ;;
     --no-cache) USE_CACHE=false; shift ;;
-    -*) echo "Error: Unrecognized option '$1'" >&2; echo >&2; show_help; exit 1 ;;
-    *) if [ -n "$PATTERN" ]; then echo "Error: Only one pattern can be specified." >&2; echo >&2; show_help; exit 1; fi; PATTERN="$1"; shift ;;
+    --prune-cache) PRUNE_CACHE=true; shift ;;
+    --clear-cache) CLEAR_CACHE=true; shift ;;
+    -*) printf 'Error: Unrecognized option %s\n\n' "$1" >&2; show_help >&2; exit "$OLLAMA_EXIT_USAGE" ;;
+    *)
+      if [[ -n "$PATTERN" ]]; then
+        die "$OLLAMA_EXIT_USAGE" "Only one pattern can be specified."
+      fi
+      PATTERN="$1"; shift ;;
   esac
 done
-# Validate sort column if provided
-if [ -n "$SORT_COL" ]; then
+
+if [[ -n "$SORT_COL" ]]; then
   case "${SORT_COL^^}" in
     NAME|ARCH|PARAMS|QUANT|DISK|CTX|VRAM|PROCESSOR) SORT_COL="${SORT_COL^^}" ;;
-    *) echo "Error: Invalid --sort column '$SORT_COL'. Use: NAME, ARCH, PARAMS, QUANT, DISK, CTX, VRAM, PROCESSOR." >&2; exit 1 ;;
+    *) die "$OLLAMA_EXIT_USAGE" "Invalid --sort column '$SORT_COL'. Use: NAME, ARCH, PARAMS, QUANT, DISK, CTX, VRAM, PROCESSOR." ;;
   esac
 fi
 
-# --- Color and Style Definitions ---
-BOLD=$(tput bold)
-RESET=$(tput sgr0)
-YELLOW=$(tput setaf 3)
-GREEN=$(tput setaf 2)
-BLUE=$(tput setaf 4)
-CACHED_COLOR=$(tput setaf 240)
+if [[ ! "$LOAD_TIMEOUT" =~ ^[0-9]+$ ]] || (( LOAD_TIMEOUT < 1 )); then
+  die "$OLLAMA_EXIT_USAGE" "--timeout must be a positive number of seconds."
+fi
 
-# --- Functions ---
-function aligned_spinners() {
-    local pid_to_watch=$1; local spin_chars="/-\\|"; local i=0
-    local used_ctx_col=$2; local vram_col=$3; local proc_col=$4
+# Validate the pattern once, so an invalid regex fails cleanly rather than
+# once per model. The pattern is only ever used as a bash ERE, never evaluated.
+if [[ -n "$PATTERN" ]]; then
+  validate_regex "$PATTERN" \
+    || die "$OLLAMA_EXIT_USAGE" "Invalid regular expression: $PATTERN"
+fi
+
+setup_term
+$OLLAMA_TTY || INTERACTIVE_MODE=false
+
+# --- State ---
+# Initialised explicitly: 'declare -a x' alone leaves the array unset, which
+# trips 'set -u' when no model matches the filter and nothing is ever appended.
+declare -a names=() ids=() arch_list=() param_list=() quant_list=()
+declare -a disk_bytes=() max_contexts=() used_contexts=() vram_bytes=() processors=()
+declare -a load_sources=() meas_epochs=() modified_ats=()
+declare -a resolved_indices=() pending_indices=()
+declare -a self_loaded=()
+declare -a TEMP_FILES=()
+RENDER_FIRST_CALL=true
+LOAD_PID=""
+FAILED_COUNT=0
+
+# --- Cleanup and interrupt handling ---
+restore_terminal() {
+    if [[ "${OLLAMA_TTY:-false}" == true ]]; then
+        tput cnorm 2>/dev/null || true
+    fi
+}
+
+on_exit() {
+    restore_terminal
+    (( ${#TEMP_FILES[@]} > 0 )) && rm -f "${TEMP_FILES[@]}"
+    ollama_common_cleanup
+}
+
+# Leaves the cursor on a fresh line below the rendered table, so later output
+# does not overwrite it.
+move_below_table() {
+    if $INTERACTIVE_MODE && [[ "$RENDER_FIRST_CALL" == false ]]; then
+        tput rc 2>/dev/null || true
+        tput cud $(( ${#names[@]} + 1 )) 2>/dev/null || true
+        tput cr 2>/dev/null || true
+        printf '\n'
+    fi
+}
+
+on_interrupt() {
+    # Further interrupts must not cut cleanup short.
+    trap '' INT
+    if [[ -n "$LOAD_PID" ]] && kill -0 "$LOAD_PID" 2>/dev/null; then
+        kill "$LOAD_PID" 2>/dev/null || true
+    fi
+    move_below_table
+    printf 'Cancelled by user.\n'
+
+    # Release only models this run loaded, so a model another user left
+    # resident is never evicted.
+    if (( ${#self_loaded[@]} > 0 )); then
+        OLLAMA_API_TIMEOUT=15
+        printf 'Releasing %d model(s) loaded by this run...\n' "${#self_loaded[@]}"
+        local m
+        for m in "${self_loaded[@]}"; do
+            api_post /api/generate \
+                "$(printf '%s' "$m" | jq -Rc '{model: ., prompt: "", keep_alive: 0, stream: false}')" \
+                > /dev/null 2>&1 || true
+        done
+    fi
+    restore_terminal
+    exit 130
+}
+
+trap on_exit EXIT
+trap on_interrupt INT
+
+# --- Cache -----------------------------------------------------------------
+# Measurement cache, one file per server so values from one host are never
+# shown for another. Tab separated, matched on exact fields:
+#   id <TAB> max_ctx <TAB> vram_bytes <TAB> processor <TAB> used_ctx <TAB> epoch
+CACHE_FILE=""
+META_CACHE_FILE=""
+LEGACY_CACHE="${SCRIPT_DIR}/ollama_details.cache"
+
+init_cache_paths() {
+    local slug
+    slug=$(host_slug)
+    CACHE_FILE="${SCRIPT_DIR}/ollama_details.${slug}.cache"
+    META_CACHE_FILE="${SCRIPT_DIR}/ollama_meta.${slug}.cache"
+}
+
+# Converts a legacy display string such as '65 GB' back into bytes. The
+# round trip through human_bytes is stable, so migrated rows still render
+# exactly as they did before.
+size_string_to_bytes() {
+    awk -v s="$1" 'BEGIN {
+        n = s + 0
+        mult = 1
+        if (s ~ /KB|KiB/)      mult = 1000
+        else if (s ~ /MB|MiB/) mult = 1000000
+        else if (s ~ /GB|GiB/) mult = 1000000000
+        else if (s ~ /TB|TiB/) mult = 1000000000000
+        printf "%.0f", n * mult
+    }'
+}
+
+# One-time import of the pre-v6.0 cache, which was not host scoped and so
+# gives no clue which server its measurements came from. Only rows whose model
+# ID is installed here are imported, so measurements taken on one server cannot
+# resurface on another. The legacy file is left in place, because a different
+# server may still have rows to claim from it.
+# Usage: migrate_legacy_cache <file-of-installed-ids>
+migrate_legacy_cache() {
+    [[ -f "$LEGACY_CACHE" ]] || return 0
+    [[ -f "$CACHE_FILE" ]] && return 0
+
+    local installed_ids="$1" tmp imported
+    tmp=$(mktemp "${CACHE_FILE}.XXXXXX") || return 0
+
+    awk -v ids_file="$installed_ids" '
+        BEGIN {
+            while ((getline id < ids_file) > 0) installed[id] = 1
+            FS = ":"
+        }
+        # Legacy layout: id:params:quant:maxctx:disk:vram:processor:usedctx
+        NF == 8 && $1 ~ /^[0-9a-f]{12}$/ && $4 ~ /^[0-9]+$/ && ($1 in installed) {
+            n = $6 + 0
+            mult = 1
+            if ($6 ~ /KB/)      mult = 1000
+            else if ($6 ~ /MB/) mult = 1000000
+            else if ($6 ~ /GB/) mult = 1000000000
+            else if ($6 ~ /TB/) mult = 1000000000000
+            printf "%s\t%s\t%.0f\t%s\t%s\t0\n", $1, $4, n * mult, $7, $8
+        }
+    ' "$LEGACY_CACHE" > "$tmp"
+
+    imported=$(wc -l < "$tmp")
+    if (( imported > 0 )); then
+        mv "$tmp" "$CACHE_FILE"
+        printf 'Imported %d cached measurement(s) for this server from %s.\n' \
+            "$imported" "$(basename "$LEGACY_CACHE")" >&2
+    else
+        rm -f "$tmp"
+    fi
+}
+
+cache_lookup() {
+    [[ -f "$CACHE_FILE" ]] || return 1
+    local found
+    found=$(awk -F'\t' -v id="$1" -v mc="$2" '
+        $1 == id && $2 == mc {
+            printf "%s\t%s\t%s\t%s\n",
+                ($3 == "" ? "0" : $3), ($4 == "" ? "-" : $4),
+                ($5 == "" ? "-" : $5), ($6 == "" ? "0" : $6)
+            exit
+        }' "$CACHE_FILE")
+    [[ -n "$found" ]] || return 1
+    printf '%s' "$found"
+}
+
+cache_store() {
+    local id="$1" maxctx="$2" vram="$3" proc="$4" usedctx="$5" epoch="$6"
+    local tmp
+    tmp=$(mktemp "${CACHE_FILE}.XXXXXX") || return 1
+    if [[ -f "$CACHE_FILE" ]]; then
+        awk -F'\t' -v id="$id" -v mc="$maxctx" \
+            '!($1 == id && $2 == mc)' "$CACHE_FILE" > "$tmp"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$maxctx" "$vram" "$proc" "$usedctx" "$epoch" >> "$tmp"
+    mv "$tmp" "$CACHE_FILE"
+}
+
+meta_lookup() {
+    [[ -f "$META_CACHE_FILE" ]] || return 1
+    local found
+    found=$(awk -F'\t' -v id="$1" '$1 == id { print $2; exit }' "$META_CACHE_FILE")
+    [[ -n "$found" ]] || return 1
+    printf '%s' "$found"
+}
+
+meta_store() {
+    printf '%s\t%s\n' "$1" "$2" >> "$META_CACHE_FILE"
+}
+
+# --- Rendering -------------------------------------------------------------
+print_progress_bar() {
+    local current=$1 total=$2
+    local percentage=0
+    (( total > 0 )) && percentage=$(( current * 100 / total ))
+    local filled_len=$(( percentage * 40 / 100 ))
+    local empty_len=$(( 40 - filled_len ))
+    local filled_bar empty_bar
+    filled_bar=$(printf "%${filled_len}s" | tr ' ' '#')
+    empty_bar=$(printf "%${empty_len}s" | tr ' ' '-')
+    if [[ "${OLLAMA_TTY:-false}" == true ]]; then
+        tput cr; tput el
+    fi
+    printf "${GREEN}Progress: [%s%s] %d%% (%d/%d)${RESET}" \
+        "$filled_bar" "$empty_bar" "$percentage" "$current" "$total"
+}
+
+aligned_spinners() {
+    local pid_to_watch=$1 used_ctx_col=$2 vram_col=$3 proc_col=$4
+    local spin_chars="/-\\|" i=0 char
     while kill -0 "$pid_to_watch" 2>/dev/null; do
-        i=$(( (i+1) %4 )); local char="${spin_chars:$i:1}"
+        i=$(( (i + 1) % 4 )); char="${spin_chars:$i:1}"
         tput hpa "$used_ctx_col"; printf "${YELLOW}%s${RESET}" "$char"
-        tput hpa "$vram_col"; printf "${YELLOW}%s${RESET}" "$char"
-        tput hpa "$proc_col"; printf "${YELLOW}%s${RESET}" "$char"
+        tput hpa "$vram_col";     printf "${YELLOW}%s${RESET}" "$char"
+        tput hpa "$proc_col";     printf "${YELLOW}%s${RESET}" "$char"
         sleep 0.1
     done
 }
-function print_progress_bar() {
-    local current=$1; local total=$2; local percentage=$((current * 100 / total))
-    local filled_len=$((percentage * 40 / 100)); local empty_len=$((40 - filled_len))
-    local filled_bar=$(printf "%${filled_len}s" | tr ' ' '#'); local empty_bar=$(printf "%${empty_len}s" | tr ' ' '-')
-    tput cr && tput el; printf "${GREEN}Progress: [%s%s] %d%% (%d/%d)${RESET}" "$filled_bar" "$empty_bar" "$percentage" "$current" "$total"
-}
 
-# Normalize value for sorting: output a string that sorts correctly (numeric columns zero-padded)
-get_sort_key() {
-    local col="$1"
-    local i="$2"
-    local val num bytes
-    case "$col" in
-        NAME)      echo "${names[$i]}" ;;
-        ARCH)     echo "${archs[$i]}" ;;
-        PARAMS)   val="${params[$i]}"; num=$(echo "$val" | sed 's/B//' | awk '{printf "%.0f", $1*1000000000}'); printf "%020d" "${num:-0}" ;;
-        QUANT)    echo "${quants[$i]}" ;;
-        DISK)     val="${disks[$i]}"; bytes=$(echo "$val" | awk '{if($2~/GB|GiB/) printf "%.0f", $1*1024*1024*1024; else if($2~/MB|MiB/) printf "%.0f", $1*1024*1024; else if($2~/KB|KiB/) printf "%.0f", $1*1024; else print 0}'); printf "%020d" "${bytes:-0}" ;;
-        CTX)      val="${max_contexts[$i]}"; printf "%020d" "${val:-0}" ;;
-        VRAM)     val="${vrams[$i]}"; bytes=$(echo "$val" | awk '{if($2~/GB|GiB/) printf "%.0f", $1*1024*1024*1024; else if($2~/MB|MiB/) printf "%.0f", $1*1024*1024; else if($2~/KB|KiB/) printf "%.0f", $1*1024; else print 0}'); printf "%020d" "${bytes:-0}" ;;
-        PROCESSOR) echo "${processors[$i]}" ;;
-        *)        echo "" ;;
+source_colour() {
+    case "$1" in
+        cached)   printf '%s' "$DIM" ;;
+        measured) printf '%s' "$GREEN" ;;
+        observed) printf '%s' "$YELLOW" ;;
+        failed)   printf '%s' "$RED" ;;
+        *)        printf '%s' "" ;;
     esac
 }
 
-# Sort a list of indices by SORT_COL; output indices one per line (for reading into array)
-sort_indices_by_column() {
-    local idx
-    for idx in "$@"; do
-        printf "%s\t%d\n" "$(get_sort_key "$SORT_COL" "$idx")" "$idx"
-    done | sort -t$'\t' -k1,1 $([ "$SORT_REVERSE" = true ] && echo -r) | cut -f2
+row_age() {
+    local i="$1"
+    case "${load_sources[$i]}" in
+        measured|observed) printf '%s' "now" ;;
+        cached)
+            local e="${meas_epochs[$i]}"
+            if [[ "$e" =~ ^[0-9]+$ ]] && (( e > 0 )); then
+                human_age $(( $(date +%s) - e ))
+            else
+                printf '%s' "?"
+            fi ;;
+        *) printf '%s' "-" ;;
+    esac
 }
 
-# Render full table: header + resolved rows (sorted) + pending rows + progress bar.
-# Uses global resolved_indices, pending_indices. In interactive mode overwrites in-place (call tput sc before first call).
+print_header() {
+    printf "${BOLD}${YELLOW}%-*s %-*s %-*s %-*s %-*s %-*s %-*s %-10s %-10s %-15s %-5s${RESET}\n" \
+        "$W_NAME" "NAME" "$W_ID" "ID" "$W_ARCH" "ARCH" "$W_PARAMS" "PARAMS" \
+        "$W_QUANT" "QUANT" "$W_DISK" "DISK" "$W_CTX" "CTX(MAX)" \
+        "CTX(USED)" "VRAM" "PROCESSOR" "AGE"
+}
+
+print_row() {
+    local i="$1" colour disk vram used proc age
+    colour=$(source_colour "${load_sources[$i]}")
+    disk=$(human_bytes "${disk_bytes[$i]}")
+    if [[ "${load_sources[$i]}" == "pending" ]]; then
+        used="-"; vram="-"; proc="-"
+    else
+        used="${used_contexts[$i]}"
+        vram=$(human_bytes "${vram_bytes[$i]}")
+        proc="${processors[$i]}"
+    fi
+    age=$(row_age "$i")
+
+    printf "${BLUE}${BOLD}%-*s${RESET} %-*s %-*s %-*s %-*s %-*s %-*s " \
+        "$W_NAME" "${names[$i]}" "$W_ID" "${ids[$i]}" "$W_ARCH" "${arch_list[$i]}" \
+        "$W_PARAMS" "${param_list[$i]}" "$W_QUANT" "${quant_list[$i]}" \
+        "$W_DISK" "$disk" "$W_CTX" "${max_contexts[$i]}"
+    printf "%s%-10s%s %s%-10s%s %s%-15s%s %s%-5s%s\n" \
+        "$colour" "$used" "$RESET" \
+        "$colour" "$vram" "$RESET" \
+        "$colour" "$proc" "$RESET" \
+        "$colour" "$age" "$RESET"
+}
+
 render_table() {
-    local total=${#names[@]}
-    local resolved_count=0
-    local i
-    for i in "${resolved_indices[@]}" "${pending_indices[@]}"; do
-        [[ "${load_sources[$i]}" != "pending" ]] && ((resolved_count++)) || true
+    local total=${#names[@]} resolved_count=0 i
+    for i in "${!names[@]}"; do
+        [[ "${load_sources[$i]}" != "pending" ]] && (( resolved_count++ )) || true
     done
+
     if $INTERACTIVE_MODE; then
         if [[ "$RENDER_FIRST_CALL" == true ]]; then
             RENDER_FIRST_CALL=false
-            # First render: do not restore/clear; cursor is before any output. Just print so table is visible.
         else
             tput rc
             tput ed
         fi
     fi
-    printf "${BOLD}${YELLOW}%-*s %-*s %-*s %-*s %-*s %-*s %-*s %-10s %-10s %-15s${RESET}\n" "$max_name_len" "NAME" "$max_id_len" "ID" "$max_arch_len" "ARCH" "$max_params_len" "PARAMS" "$max_quant_len" "QUANT" "$max_disk_len" "DISK" "$max_context_len" "CTX(MAX)" "CTX(USED)" "VRAM" "PROCESSOR"
-    for i in "${resolved_indices[@]}"; do
-        local vram_padded proc_padded used_ctx_padded vram_colored processor_colored used_ctx_colored
-        vram_padded=$(printf "%-10s" "${vrams[$i]}"); proc_padded=$(printf "%-15s" "${processors[$i]}"); used_ctx_padded=$(printf "%-10s" "${used_contexts[$i]}")
-        vram_colored="$vram_padded"; processor_colored="$proc_padded"; used_ctx_colored="$used_ctx_padded"
-        if [[ ${load_sources[$i]} == "cached" ]]; then
-            vram_colored="${CACHED_COLOR}${vram_padded}${RESET}"; processor_colored="${CACHED_COLOR}${proc_padded}${RESET}"; used_ctx_colored="${CACHED_COLOR}${used_ctx_padded}${RESET}"
-        elif [[ ${load_sources[$i]} == "live" ]]; then
-            vram_colored="${GREEN}${vram_padded}${RESET}"; processor_colored="${GREEN}${proc_padded}${RESET}"; used_ctx_colored="${GREEN}${used_ctx_padded}${RESET}"
-        fi
-        printf "${BLUE}${BOLD}%-*s${RESET} %-*s %-*s %-*s %-*s %-*s %-*s %-10s %-10s %-15s\n" "$max_name_len" "${names[$i]}" "$max_id_len" "${ids[$i]}" "$max_arch_len" "${archs[$i]}" "$max_params_len" "${params[$i]}" "$max_quant_len" "${quants[$i]}" "$max_disk_len" "${disks[$i]}" "$max_context_len" "${max_contexts[$i]}" "$used_ctx_colored" "$vram_colored" "$processor_colored"
-    done
-    for i in "${pending_indices[@]}"; do
-        printf "${BLUE}${BOLD}%-*s${RESET} %-*s %-*s %-*s %-*s %-*s %-*s %-10s %-10s %-15s\n" "$max_name_len" "${names[$i]}" "$max_id_len" "${ids[$i]}" "$max_arch_len" "${archs[$i]}" "$max_params_len" "${params[$i]}" "$max_quant_len" "${quants[$i]}" "$max_disk_len" "${disks[$i]}" "$max_context_len" "${max_contexts[$i]}" "${used_contexts[$i]}" "${vrams[$i]}" "${processors[$i]}"
-    done
+
+    print_header
+    for i in "${resolved_indices[@]}"; do print_row "$i"; done
+    for i in "${pending_indices[@]}"; do print_row "$i"; done
     print_progress_bar "$resolved_count" "$total"
+
     if $INTERACTIVE_MODE; then
-        tput cuu $((total + 1))
+        tput cuu $(( total + 1 ))
+        # cuu preserves the column, which would otherwise leave the saved
+        # position at the end of the progress bar instead of the line start.
+        tput cr
         tput sc
     fi
 }
 
-# --- Main Logic ---
-if ! ollama ps > /dev/null 2>&1; then echo "Ollama server is not running. Please start it first." >&2; exit 1; fi
-model_list_cmd="ollama ls | tail -n +2"; if [ -n "$PATTERN" ]; then model_list_cmd="$model_list_cmd | grep -E '$PATTERN'"; fi
-mapfile -t model_lines < <(eval "$model_list_cmd")
-if [ ${#model_lines[@]} -eq 0 ]; then if [ -n "$PATTERN" ]; then echo "No models found matching pattern: '$PATTERN'"; else echo "No models found."; fi; exit 0; fi
-if $USE_CACHE; then touch "$CACHE_FILE_PATH"; fi
+# --- Sorting ---------------------------------------------------------------
+get_sort_key() {
+    local col="$1" i="$2"
+    case "$col" in
+        NAME)      printf '%s' "${names[$i]}" ;;
+        ARCH)      printf '%s' "${arch_list[$i]}" ;;
+        QUANT)     printf '%s' "${quant_list[$i]}" ;;
+        PROCESSOR) printf '%s' "${processors[$i]}" ;;
+        PARAMS)    printf '%020d' "$(params_to_number "${param_list[$i]}")" ;;
+        DISK)      printf '%020d' "${disk_bytes[$i]:-0}" ;;
+        CTX)       printf '%020d' "${max_contexts[$i]:-0}" ;;
+        VRAM)      printf '%020d' "${vram_bytes[$i]:-0}" ;;
+        *)         printf '%s' "" ;;
+    esac
+}
 
-# --- Phase 0: Pre-scan ---
-declare -a names ids disks archs params quants max_contexts used_contexts vrams processors load_sources
-max_name_len=4; max_id_len=2; max_arch_len=4; max_params_len=6; max_quant_len=5; max_context_len=8; max_disk_len=4
+sort_indices_by_column() {
+    local idx
+    local -a sort_args=(-t$'\t' '-k1,1')
+    [[ "$SORT_REVERSE" == true ]] && sort_args+=(-r)
+    for idx in "$@"; do
+        printf '%s\t%d\n' "$(get_sort_key "$SORT_COL" "$idx")" "$idx"
+    done | LC_ALL=C sort "${sort_args[@]}" | cut -f2
+}
 
-for line in "${model_lines[@]}"; do
-    read -r name id disk_size unit_disk _ <<< "$line"
-    names+=("$name"); ids+=("$id"); disk="${disk_size} ${unit_disk}"; disks+=("$disk")
-    model_details=$(ollama show "$name" 2>/dev/null)
-    
-    # FIX APPLIED HERE: Added '; exit' to awk commands to handle multimodal models
-    arch=$(echo "$model_details" | awk '/^    architecture/ {print $2; exit}'); archs+=("${arch:-"-"}")
-    param=$(echo "$model_details" | awk '/^    parameters/ {print $2; exit}'); params+=("${param:-"-"}")
-    quant=$(echo "$model_details" | awk '/^    quantization/ {print $2; exit}'); quants+=("${quant:-"-"}")
-    max_context=$(echo "$model_details" | awk '/^    context length/ {print $NF; exit}'); max_contexts+=("${max_context:-"-"}")
-    
-    used_contexts+=("-"); vrams+=("-"); processors+=("-"); load_sources+=("pending")
+# --- Data acquisition ------------------------------------------------------
+ps_snapshot() {
+    if api_get /api/ps; then
+        printf '%s' "$API_BODY"
+    else
+        printf '%s' '{"models":[]}'
+    fi
+}
 
-    if (( ${#name} > max_name_len )); then max_name_len=${#name}; fi
-    if (( ${#id} > max_id_len )); then max_id_len=${#id}; fi
-    if (( ${#arch} > max_arch_len )); then max_arch_len=${#arch}; fi
-    if (( ${#param} > max_params_len )); then max_params_len=${#param}; fi
-    if (( ${#quant} > max_quant_len )); then max_quant_len=${#quant}; fi
-    if (( ${#max_context} > max_context_len )); then max_context_len=${#max_context}; fi
-    if (( ${#disk} > max_disk_len )); then max_disk_len=${#disk}; fi
+# Extracts "size_vram<TAB>size<TAB>context_length" for one model, or nothing.
+ps_entry_for() {
+    printf '%s' "$1" | jq -r --arg n "$2" '
+        .models // [] | map(select(.name == $n)) | .[0]
+        | if . == null then empty
+          else "\(.size_vram // 0)\t\(.size // 0)\t\(.context_length // 0)"
+          end'
+}
+
+compute_processor() {
+    local vram="$1" total="$2"
+    awk -v v="$vram" -v t="$total" 'BEGIN {
+        if (t <= 0)      { print "-";          exit }
+        if (v <= 0)      { print "100% CPU";   exit }
+        if (v >= t)      { print "100% GPU";   exit }
+        gpu = int(v * 100 / t + 0.5)
+        if (gpu < 1)  gpu = 1
+        if (gpu > 99) gpu = 99
+        printf "%d%%/%d%% CPU/GPU", 100 - gpu, gpu
+    }'
+}
+
+# --- Main ------------------------------------------------------------------
+ollama_preflight
+init_cache_paths
+
+if $CLEAR_CACHE; then
+    rm -f "$CACHE_FILE" "$META_CACHE_FILE"
+    printf 'Cleared cache for %s.\n' "$(host_slug)"
+    exit "$OLLAMA_EXIT_OK"
+fi
+
+if ! api_get /api/tags; then
+    die "$OLLAMA_EXIT_UNREACHABLE" "Could not list models: ${API_ERROR}"
+fi
+TAGS_JSON="$API_BODY"
+
+# Default order is newest first, matching 'ollama ls'.
+# Every field gets a non-empty fallback: bash treats tab as IFS whitespace, so
+# a run of tabs would collapse and shift every later field left.
+mapfile -t tag_rows < <(printf '%s' "$TAGS_JSON" | jq -r '
+    [ .models // [] | .[] ]
+    | sort_by(.modified_at) | reverse
+    | .[]
+    | [ (.name // "-"),
+        (.digest // "-" | .[0:12]),
+        (.details.family // "-"),
+        (.details.parameter_size // "-"),
+        (.details.quantization_level // "-"),
+        (.size // 0 | tostring),
+        (.details.context_length // 0 | tostring),
+        (.modified_at // "-") ]
+    | @tsv')
+
+INSTALLED_IDS_FILE=$(mktemp) || die "$OLLAMA_EXIT_PARTIAL" "Could not create a temporary file."
+TEMP_FILES+=("$INSTALLED_IDS_FILE")
+printf '%s\n' "${tag_rows[@]}" | cut -f2 > "$INSTALLED_IDS_FILE"
+
+$USE_CACHE && migrate_legacy_cache "$INSTALLED_IDS_FILE"
+
+if $PRUNE_CACHE; then
+    if [[ ! -f "$CACHE_FILE" ]]; then
+        printf 'No cache to prune for %s.\n' "$(host_slug)"
+        exit "$OLLAMA_EXIT_OK"
+    fi
+    before=$(wc -l < "$CACHE_FILE")
+    tmp=$(mktemp "${CACHE_FILE}.XXXXXX")
+    awk -F'\t' 'NR == FNR { keep[$1] = 1; next } ($1 in keep)' "$INSTALLED_IDS_FILE" "$CACHE_FILE" > "$tmp"
+    after=$(wc -l < "$tmp")
+    mv "$tmp" "$CACHE_FILE"
+    printf 'Pruned %d stale entr%s (%d remaining).\n' \
+        "$(( before - after ))" "$([[ $(( before - after )) -eq 1 ]] && printf 'y' || printf 'ies')" "$after"
+    exit "$OLLAMA_EXIT_OK"
+fi
+
+W_NAME=4; W_ID=2; W_ARCH=4; W_PARAMS=6; W_QUANT=5; W_CTX=8; W_DISK=4
+
+for row in "${tag_rows[@]}"; do
+    IFS=$'\t' read -r r_name r_id r_arch r_params r_quant r_size r_ctx r_mod <<< "$row"
+    [[ -z "$r_name" ]] && continue
+    if [[ -n "$PATTERN" ]] && ! [[ "$r_name" =~ $PATTERN ]]; then
+        continue
+    fi
+
+    # /api/tags omits context_length for some models; fall back to /api/show
+    # and remember the answer, since it cannot change for a given digest.
+    if [[ "$r_ctx" == "0" || -z "$r_ctx" || "$r_ctx" == "null" ]]; then
+        if $USE_CACHE && r_ctx=$(meta_lookup "$r_id"); then
+            :
+        else
+            r_ctx=""
+            if api_post /api/show "$(printf '%s' "$r_name" | jq -Rc '{model: .}')"; then
+                r_ctx=$(printf '%s' "$API_BODY" | jq -r '
+                    (.model_info // {}) | to_entries
+                    | map(select(.key | endswith(".context_length")))
+                    | (.[0].value // "") | tostring')
+            fi
+            [[ "$r_ctx" == "null" ]] && r_ctx=""
+            if [[ -n "$r_ctx" ]] && $USE_CACHE; then
+                meta_store "$r_id" "$r_ctx"
+            fi
+        fi
+    fi
+    [[ -z "$r_ctx" ]] && r_ctx="-"
+
+    names+=("$r_name"); ids+=("$r_id"); arch_list+=("$r_arch")
+    param_list+=("$r_params"); quant_list+=("$r_quant")
+    disk_bytes+=("$r_size"); max_contexts+=("$r_ctx"); modified_ats+=("$r_mod")
+    used_contexts+=("-"); vram_bytes+=("0"); processors+=("-")
+    load_sources+=("pending"); meas_epochs+=("0")
+
+    disk_str=$(human_bytes "$r_size")
+    (( ${#r_name}    > W_NAME ))   && W_NAME=${#r_name}
+    (( ${#r_id}      > W_ID ))     && W_ID=${#r_id}
+    (( ${#r_arch}    > W_ARCH ))   && W_ARCH=${#r_arch}
+    (( ${#r_params}  > W_PARAMS )) && W_PARAMS=${#r_params}
+    (( ${#r_quant}   > W_QUANT ))  && W_QUANT=${#r_quant}
+    (( ${#r_ctx}     > W_CTX ))    && W_CTX=${#r_ctx}
+    (( ${#disk_str}  > W_DISK ))   && W_DISK=${#disk_str}
+    true
 done
 
-# --- Define Dynamic Positions ---
-((max_name_len++)); ((max_id_len++)); ((max_arch_len++)); ((max_params_len++)); ((max_quant_len++)); ((max_disk_len++)); ((max_context_len++));
-USED_CTX_COL_POS=$((max_name_len + max_id_len + max_arch_len + max_params_len + max_quant_len + max_disk_len + max_context_len + 8 - 1))
-VRAM_COL_POS=$((USED_CTX_COL_POS + 10 + 1))
-PROC_COL_POS=$((VRAM_COL_POS + 10 + 1))
+if (( ${#names[@]} == 0 )); then
+    if [[ -n "$PATTERN" ]]; then
+        printf "No models found matching pattern: '%s'\n" "$PATTERN"
+    else
+        printf 'No models found.\n'
+    fi
+    exit "$OLLAMA_EXIT_OK"
+fi
 
-# ==============================================================================
-# --- SCRIPT EXECUTION ---
-# ==============================================================================
-if $INTERACTIVE_MODE; then tput civis; trap 'tput rc; tput cr; tput el; tput cnorm; printf "\nCancelled by user.\n"; exit 1' SIGINT; fi
+(( W_NAME++ )); (( W_ID++ )); (( W_ARCH++ )); (( W_PARAMS++ ))
+(( W_QUANT++ )); (( W_DISK++ )); (( W_CTX++ ))
+USED_CTX_COL_POS=$(( W_NAME + W_ID + W_ARCH + W_PARAMS + W_QUANT + W_DISK + W_CTX + 7 ))
+VRAM_COL_POS=$(( USED_CTX_COL_POS + 11 ))
+PROC_COL_POS=$(( VRAM_COL_POS + 11 ))
+# Printed width of one row, derived from the format string in print_row: the
+# seven variable columns, the fixed 10/10/15/5 columns, and ten separators.
+TABLE_WIDTH=$(( W_NAME + W_ID + W_ARCH + W_PARAMS + W_QUANT + W_DISK + W_CTX + 10 + 10 + 15 + 5 + 10 ))
 
-# Static sort columns: data known after Phase 0; no two-zone split needed
-SORT_IS_STATIC=false
-[[ -z "$SORT_COL" || "$SORT_COL" == "NAME" || "$SORT_COL" == "ARCH" || "$SORT_COL" == "PARAMS" || "$SORT_COL" == "QUANT" || "$SORT_COL" == "DISK" || "$SORT_COL" == "CTX" ]] && SORT_IS_STATIC=true
+# In-place redrawing depends on every row occupying exactly one visible line.
+# If the table is taller than the window it scrolls, and if it is wider the
+# rows wrap; either way the saved cursor position stops matching the rows, so
+# fall back to plain output.
+if $INTERACTIVE_MODE; then
+    term_lines=$(tput lines 2>/dev/null || printf '24')
+    term_cols=$(tput cols 2>/dev/null || printf '80')
+    if (( ${#names[@]} + 2 > term_lines )) || (( TABLE_WIDTH > term_cols )); then
+        INTERACTIVE_MODE=false
+    fi
+fi
 
-declare -a resolved_indices pending_indices sorted_indices
-RENDER_FIRST_CALL=true
+# Anything already resident is reported without touching it.
+PS_JSON=$(ps_snapshot)
+for i in "${!names[@]}"; do
+    entry=$(ps_entry_for "$PS_JSON" "${names[$i]}")
+    if [[ -n "$entry" ]]; then
+        IFS=$'\t' read -r e_vram e_size e_ctx <<< "$entry"
+        vram_bytes[$i]="$e_vram"
+        processors[$i]=$(compute_processor "$e_vram" "$e_size")
+        used_contexts[$i]="$e_ctx"
+        load_sources[$i]="observed"
+        meas_epochs[$i]=$(date +%s)
+    elif $USE_CACHE && cached=$(cache_lookup "${ids[$i]}" "${max_contexts[$i]}"); then
+        IFS=$'\t' read -r c_vram c_proc c_used c_epoch <<< "$cached"
+        vram_bytes[$i]="$c_vram"
+        processors[$i]="$c_proc"
+        used_contexts[$i]="$c_used"
+        load_sources[$i]="cached"
+        meas_epochs[$i]="${c_epoch:-0}"
+    fi
+done
 
-# --- Phase 1a: Cache pass (check cache for ALL models upfront) ---
-if ! $QUICK_MODE; then
+SORT_IS_STATIC=true
+[[ "$SORT_COL" == "VRAM" || "$SORT_COL" == "PROCESSOR" ]] && SORT_IS_STATIC=false
+
+if [[ -z "$SORT_COL" ]]; then
+    # Already ordered newest first by the jq query above.
+    if [[ "$SORT_REVERSE" == true ]]; then
+        mapfile -t resolved_indices < <(printf '%s\n' "${!names[@]}" | tac)
+    else
+        resolved_indices=("${!names[@]}")
+    fi
+    pending_indices=()
+elif $SORT_IS_STATIC; then
+    mapfile -t resolved_indices < <(sort_indices_by_column "${!names[@]}")
+    pending_indices=()
+else
+    resolved_indices=(); pending_indices=()
     for i in "${!names[@]}"; do
-        name="${names[$i]}"; id="${ids[$i]}"; fingerprint="${id}:${params[$i]}:${quants[$i]}:${max_contexts[$i]}:${disks[$i]}"
-        if $USE_CACHE; then
-            cached_line=$(grep "^$fingerprint:" "$CACHE_FILE_PATH" 2>/dev/null)
-            if [ -n "$cached_line" ]; then
-                data_part="${cached_line#"$fingerprint:"}"; IFS=':' read -r vram processor used_context <<< "$data_part"
-                vrams[$i]="$vram"; processors[$i]="$processor"; used_contexts[$i]="$used_context"; load_sources[$i]="cached"
-            fi
+        if [[ "${load_sources[$i]}" != "pending" ]]; then
+            resolved_indices+=("$i")
+        else
+            pending_indices+=("$i")
         fi
     done
-
-    if $SORT_IS_STATIC; then
-        # All display-order data is known; sort entire list once
-        mapfile -t resolved_indices < <(sort_indices_by_column "${!names[@]}")
-        pending_indices=()
-    else
-        # Dynamic sort: resolved = cache hits (sorted), pending = cache misses (original order)
-        resolved_indices=()
-        pending_indices=()
-        for i in "${!names[@]}"; do
-            if [[ "${load_sources[$i]}" != "pending" ]]; then
-                resolved_indices+=("$i")
-            else
-                pending_indices+=("$i")
-            fi
-        done
-        if [ ${#resolved_indices[@]} -gt 0 ]; then
-            mapfile -t resolved_indices < <(sort_indices_by_column "${resolved_indices[@]}")
-        fi
+    if (( ${#resolved_indices[@]} > 0 )); then
+        mapfile -t resolved_indices < <(sort_indices_by_column "${resolved_indices[@]}")
     fi
+fi
 
-    if $INTERACTIVE_MODE; then
-        tput sc
-        render_table
-    fi
+if $INTERACTIVE_MODE; then
+    tput civis
+    tput sc
+    render_table
+fi
 
-    # --- Phase 1b: Live pass (load dynamic data for cache misses only) ---
-    # Build list of indices to load: when static, those still pending in resolved order; when dynamic, pending_indices
-    declare -a to_load
+if ! $QUICK_MODE; then
+    declare -a to_load=()
     if $SORT_IS_STATIC; then
         for i in "${resolved_indices[@]}"; do
             [[ "${load_sources[$i]}" == "pending" ]] && to_load+=("$i") || true
@@ -257,93 +660,92 @@ if ! $QUICK_MODE; then
         to_load=("${pending_indices[@]}")
     fi
 
+    OLLAMA_API_TIMEOUT="$LOAD_TIMEOUT"
+
     for i in "${to_load[@]}"; do
-        name="${names[$i]}"; id="${ids[$i]}"; fingerprint="${id}:${params[$i]}:${quants[$i]}:${max_contexts[$i]}:${disks[$i]}"
+        name="${names[$i]}"
+
         if $INTERACTIVE_MODE; then
-            # Position cursor on this model's row and show spinner (static: row of i in table; dynamic: first pending row)
             tput rc
             if $SORT_IS_STATIC; then
                 line_off=1
                 for idx in "${resolved_indices[@]}"; do
                     [[ "$idx" -eq "$i" ]] && break
-                    ((line_off++)) || true
+                    (( line_off++ )) || true
                 done
                 tput cud "$line_off"
             else
-                tput cud $((1 + ${#resolved_indices[@]}))
+                tput cud $(( 1 + ${#resolved_indices[@]} ))
             fi
             tput hpa "$USED_CTX_COL_POS"
         fi
-        ollama run "$name" " " --keepalive "$KEEPALIVE_DURATION" --nowordwrap > /dev/null 2>&1 < /dev/null &
-        ollama_pid=$!
+
+        payload=$(printf '%s' "$name" | jq -Rc \
+            --arg ka "$KEEPALIVE_DURATION" \
+            '{model: ., prompt: "", keep_alive: $ka, stream: false}')
+
+        api_post /api/generate "$payload" > /dev/null 2>&1 &
+        LOAD_PID=$!
         if $INTERACTIVE_MODE; then
-            aligned_spinners "$ollama_pid" "$USED_CTX_COL_POS" "$VRAM_COL_POS" "$PROC_COL_POS"
-        else
-            wait "$ollama_pid"
+            aligned_spinners "$LOAD_PID" "$USED_CTX_COL_POS" "$VRAM_COL_POS" "$PROC_COL_POS"
         fi
-        ps_info=""
-        for _ in {1..10}; do ps_info=$(ollama ps | grep "$id" 2>/dev/null); [ -n "$ps_info" ] && break; sleep 0.1; done
-        vram="-"; processor="-"; used_context="-"
-        [ -n "$ps_info" ] && { vram=$(echo "$ps_info" | awk '{print $3, $4}'); processor=$(echo "$ps_info" | awk '{print $5, $6}'); used_context=$(echo "$ps_info" | awk '{print $7}'); }
-        vrams[$i]="$vram"; processors[$i]="$processor"; used_contexts[$i]="$used_context"; load_sources[$i]="live"
-        if $USE_CACHE && ! [[ "$vram" == "-" && "$processor" == "-" && "$used_context" == "-" ]]; then
-            temp_cache_file="${CACHE_FILE_PATH}.tmp"
-            grep -v "^$fingerprint:" "$CACHE_FILE_PATH" 2>/dev/null > "$temp_cache_file" || true
-            echo "$fingerprint:$vram:$processor:$used_context" >> "$temp_cache_file"
-            mv "$temp_cache_file" "$CACHE_FILE_PATH"
+        wait "$LOAD_PID"
+        load_rc=$?
+        LOAD_PID=""
+
+        if (( load_rc == 0 )); then
+            self_loaded+=("$name")
         fi
 
-        if $SORT_IS_STATIC; then
-            if $INTERACTIVE_MODE; then render_table; fi
+        entry=""
+        for _ in {1..10}; do
+            entry=$(ps_entry_for "$(ps_snapshot)" "$name")
+            [[ -n "$entry" ]] && break
+            sleep 0.2
+        done
+
+        if [[ -n "$entry" ]]; then
+            IFS=$'\t' read -r e_vram e_size e_ctx <<< "$entry"
+            vram_bytes[$i]="$e_vram"
+            processors[$i]=$(compute_processor "$e_vram" "$e_size")
+            used_contexts[$i]="$e_ctx"
+            load_sources[$i]="measured"
+            meas_epochs[$i]=$(date +%s)
+            if $USE_CACHE; then
+                cache_store "${ids[$i]}" "${max_contexts[$i]}" \
+                    "$e_vram" "${processors[$i]}" "$e_ctx" "${meas_epochs[$i]}"
+            fi
         else
-            # Move from pending to resolved and re-sort resolved
+            used_contexts[$i]="?"
+            processors[$i]="unavailable"
+            load_sources[$i]="failed"
+            (( FAILED_COUNT++ )) || true
+        fi
+
+        if ! $SORT_IS_STATIC; then
             new_pending=()
-            for idx in "${pending_indices[@]}"; do [[ "$idx" != "$i" ]] && new_pending+=("$idx") || true; done
+            for idx in "${pending_indices[@]}"; do
+                [[ "$idx" != "$i" ]] && new_pending+=("$idx") || true
+            done
             pending_indices=("${new_pending[@]}")
             resolved_indices+=("$i")
             mapfile -t resolved_indices < <(sort_indices_by_column "${resolved_indices[@]}")
-            if $INTERACTIVE_MODE; then render_table; fi
         fi
+
+        $INTERACTIVE_MODE && render_table
     done
 fi
 
-# --- Build sorted_indices for Phase 2 (non-interactive and quick mode) ---
-if [ -n "$SORT_COL" ]; then
-    mapfile -t sorted_indices < <(sort_indices_by_column "${!names[@]}")
-else
-    sorted_indices=("${!names[@]}")
-fi
-
-# --- Phase 2: Final Render ---
 if $INTERACTIVE_MODE; then
-    if $QUICK_MODE; then
-        # In interactive quick mode, we need to print the table now
-        printf "${BOLD}${YELLOW}%-*s %-*s %-*s %-*s %-*s %-*s %-*s${RESET}\n" "$max_name_len" "NAME" "$max_id_len" "ID" "$max_arch_len" "ARCH" "$max_params_len" "PARAMS" "$max_quant_len" "QUANT" "$max_disk_len" "DISK" "$max_context_len" "CTX(MAX)"
-        for i in "${sorted_indices[@]}"; do
-             printf "${BLUE}${BOLD}%-*s${RESET} %-*s %-*s %-*s %-*s %-*s %-*s\n" "$max_name_len" "${names[$i]}" "$max_id_len" "${ids[$i]}" "$max_arch_len" "${archs[$i]}" "$max_params_len" "${params[$i]}" "$max_quant_len" "${quants[$i]}" "$max_disk_len" "${disks[$i]}" "$max_context_len" "${max_contexts[$i]}"
-        done
-    else
-        # Move cursor below the table so the shell prompt does not overwrite it (cursor was left at header by render_table)
-        tput cud $((${#names[@]} + 1))
-        printf '\n'
-        tput cnorm
-    fi
+    move_below_table
 else
-    # Non-interactive mode prints the complete, final table here.
-    if $QUICK_MODE; then
-        printf "${BOLD}${YELLOW}%-*s %-*s %-*s %-*s %-*s %-*s %-*s${RESET}\n" "$max_name_len" "NAME" "$max_id_len" "ID" "$max_arch_len" "ARCH" "$max_params_len" "PARAMS" "$max_quant_len" "QUANT" "$max_disk_len" "DISK" "$max_context_len" "CTX(MAX)"
-    else
-        printf "${BOLD}${YELLOW}%-*s %-*s %-*s %-*s %-*s %-*s %-*s %-10s %-10s %-15s${RESET}\n" "$max_name_len" "NAME" "$max_id_len" "ID" "$max_arch_len" "ARCH" "$max_params_len" "PARAMS" "$max_quant_len" "QUANT" "$max_disk_len" "DISK" "$max_context_len" "CTX(MAX)" "CTX(USED)" "VRAM" "PROCESSOR"
-    fi
-
-    for i in "${sorted_indices[@]}"; do
-        vram_padded=$(printf "%-10s" "${vrams[$i]}"); proc_padded=$(printf "%-15s" "${processors[$i]}"); used_ctx_padded=$(printf "%-10s" "${used_contexts[$i]}")
-        vram_colored="$vram_padded"; processor_colored="$proc_padded"; used_ctx_colored="$used_ctx_padded"
-        if [[ ${load_sources[$i]} == "cached" ]]; then vram_colored="${CACHED_COLOR}${vram_padded}${RESET}"; processor_colored="${CACHED_COLOR}${proc_padded}${RESET}"; used_ctx_colored="${CACHED_COLOR}${used_ctx_padded}${RESET}";
-        elif [[ ${load_sources[$i]} == "live" ]]; then vram_colored="${GREEN}${vram_padded}${RESET}"; processor_colored="${GREEN}${proc_padded}${RESET}"; used_ctx_colored="${GREEN}${used_ctx_padded}${RESET}"; fi
-        
-        printf "${BLUE}${BOLD}%-*s${RESET} %-*s %-*s %-*s %-*s %-*s %-*s" "$max_name_len" "${names[$i]}" "$max_id_len" "${ids[$i]}" "$max_arch_len" "${archs[$i]}" "$max_params_len" "${params[$i]}" "$max_quant_len" "${quants[$i]}" "$max_disk_len" "${disks[$i]}" "$max_context_len" "${max_contexts[$i]}"
-        if ! $QUICK_MODE; then printf " %s %s %s" "$used_ctx_colored" "$vram_colored" "$processor_colored"; fi
-        printf "\n"
-    done
+    print_header
+    for i in "${resolved_indices[@]}"; do print_row "$i"; done
+    for i in "${pending_indices[@]}"; do print_row "$i"; done
 fi
+
+if (( FAILED_COUNT > 0 )); then
+    printf '%d model(s) could not be measured.\n' "$FAILED_COUNT" >&2
+    exit "$OLLAMA_EXIT_PARTIAL"
+fi
+exit "$OLLAMA_EXIT_OK"

@@ -6,86 +6,185 @@ A collection of utility scripts for managing Ollama models on Linux systems. The
 
 Ollama is a framework that allows you to run large language models locally. These utilities help you manage your Ollama installation more efficiently.
 
+## Shared Library
+
+All scripts source `ollama_common.sh`, which holds the API client, the model
+dependency map, formatting helpers and the proxy authentication logic. Keep it
+next to the scripts; they refuse to run without it.
+
+Every script uses the same exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Usage error |
+| 2 | Missing dependency, or no proxy key when one is needed |
+| 3 | Server unreachable, or refusing privileged operations |
+| 4 | Completed, but one or more models failed |
+
 ## Tools Included
 
 ### 1. Update All Models (ollama_update_all.sh)
 
-Automatically checks for and pulls the latest versions of all installed Ollama models. Builds a dependency tree so that standard registry models are updated first, and custom models (e.g. those created with `ollama_set_ctx.sh`) are updated by detecting their base model and rebuilding after the base is pulled.
+Pulls the latest version of every installed model. Models that exist only
+locally (for example those created by `ollama_set_ctx.sh`) are rebuilt on top of
+their base model, with their `PARAMETER` overrides preserved.
+
+A base model is only accepted on conclusive evidence:
+
+1. `details.parent_model` from the API, when it names another installed model.
+   This field is frequently absent, self-referential, or a filesystem path from
+   the machine that originally built the model, so it is always validated.
+2. The `FROM` weights-blob digest, when exactly one other installed model
+   shares it.
+
+When neither is conclusive the model is **skipped with an explanation** rather
+than rebuilt on a guess. Earlier versions matched on architecture, parameter
+count and quantization, which are not unique: that could rebuild `qwen3.5:35b`
+on top of `qwen3.6:35b`. A model is also never rebuilt on top of its own
+derivative.
 
 **Features:**
-- Updates all models in sequence with clear feedback
-- Standard models: pulls from registry and optionally restores your PARAMETER overrides (e.g. `num_ctx`)
-- Custom models: detects the base model via hash matching; if the hash link is broken (e.g. base was updated), falls back to property fingerprint matching (architecture + parameters + quantization) to identify the correct parent (e.g. `gemma3:27b-it-qat` for `gemma3:100k_num_ctx`), then pulls the base and rebuilds the custom model
+- `--dry-run` reports the base model each local-only model would use, changing
+  nothing. Run this first.
+- `-p, --pattern <regex>` limits the run to matching models
+- `-y, --yes` skips the confirmation prompt
+- Closing summary of updated, rebuilt, skipped and failed models; exit 4 if any
+  failed
+- A failed pull is never taken as proof that a model is local-only. The server
+  is asked directly whether privileged operations are permitted, because the
+  CLI reports an authorization failure and a genuinely missing model in
+  indistinguishable terms.
 
 ### 2. Context Size Manager (ollama_set_ctx.sh)
 
-A powerful utility to optimize and manage the context window size for your Ollama models.
-Ollama per default limits context size for models and with this utility you can set it to the models trained context size. 
+Sets the `num_ctx` parameter of your models. Ollama defaults to a small context
+regardless of what a model was trained for; this raises it, optionally capped.
 
 **Features:**
-- Interactive per-model confirmation [y/N/all]
-- Non-interactive mode with `-y` for batch processing
-- Global context size cap with `-m <value>`
-- Force mode to overwrite existing context settings
-- Single model or batch mode operation
-- Support for international number formats
+- Interactive per-model confirmation `[y/N/all]`, or `-y` for unattended runs
+- Cap with `-m <size>`, or set exactly with `-s <size>`
+- Sizes accept plain numbers, `k`/`M`, and decimals with a unit: `8192`, `8k`,
+  `1.5k` (= 1536), `1M`. A decimal with no unit (`1.5`) or a comma (`1,5k`) is
+  rejected rather than guessed at.
+- Refuses a context larger than the model's native length unless `-f` is given,
+  since Ollama will not extend a model beyond its trained context
+- Batch mode skips models that are themselves derived from another installed
+  model, because deriving from a derivative stacks overrides.
+  `--include-derived` opts in.
+- Refuses to create a model whose generated name equals its own source, which
+  would rebuild it on top of itself
+- Verifies the applied `num_ctx` by reading it back from the server
+
+> `-s` means `--set-ctx` here, but `--sort` in `ollama_ls_details.sh`. The flags
+> are kept as they are for compatibility.
 
 ### 3. Modelfile Backup (ollama_backup.sh)
 
-Backs up all Modelfiles for installed models into a dated directory (`ollama_modelfile_backups_YYYYMMDD/`). Each model is saved as `<model_name>.Modelfile` (colons in names replaced with underscores for filesystem safety). Use these files to restore or inspect configurations later.
+Backs up the Modelfile of every installed model into a timestamped directory
+(`ollama_modelfile_backups_YYYYMMDD_HHMMSS/`), written next to the script rather
+than into the current working directory.
+
+Two files are written per model:
+
+| File | Purpose |
+| --- | --- |
+| `<name>.Modelfile` | The server's raw dump, kept verbatim as a record. **Not restorable:** its `FROM` line points at a blob path on the server, such as `FROM /root/.ollama/models/blobs/sha256-...`, which no other machine can resolve. |
+| `<name>.restore.Modelfile` | The same overrides with `FROM` rewritten to name a real model. This is the file to restore from. |
+
+`MANIFEST.txt` records the server, the timestamp, and the base model resolved
+for each entry. Each dump is verified to be non-empty, and an existing
+non-empty target directory is never overwritten without `--force`.
 
 ```bash
 ./ollama_backup.sh
-# To restore a model: ollama create <model_name> -f ollama_modelfile_backups_YYYYMMDD/<filename>
+
+# Restore a model:
+ollama create <model_name> -f ollama_modelfile_backups_YYYYMMDD_HHMMSS/<name>.restore.Modelfile
 ```
 
 ### 4. Ollama Detailed List (ollama_ls_details.sh)
 
-A utility script to display a detailed list of Ollama models.
-It provides information such as architecture, parameters, quantization,
-disk size, maximum context length, used context length, VRAM usage, and processor.
-It supports filtering by regex patterns, quick mode, caching, and interactive UI.
+Displays a detailed table of your models: architecture, parameters,
+quantization, disk size, maximum and in-use context, VRAM and processor
+placement. Static metadata comes from a single API request, so listing is fast.
+
+**Columns:**
+
+| Column | Meaning |
+| --- | --- |
+| NAME | Model name |
+| ID | Ollama's identifier (first 12 characters of the manifest digest) |
+| ARCH | Architecture, for example `qwen3`, `gemma3` |
+| PARAMS | Parameter count, for example `7.6B`, `307.58M` |
+| QUANT | Quantization, for example `Q4_K_M`, `Q8_0`, `F16` |
+| DISK | On-disk size |
+| CTX(MAX) | The model's maximum context length |
+| CTX(USED) | Context actually allocated when loaded |
+| VRAM | VRAM in use when loaded |
+| PROCESSOR | Placement, for example `100% GPU`, `38%/62% CPU/GPU` |
+| AGE | How old the displayed measurement is |
+
+CTX(USED), VRAM and PROCESSOR require the model to be loaded, so they are
+colour-coded by origin: **measured** by this run, **observed** because the model
+was already resident, or restored from **cache**.
 
 **Features:**
-- Detailed model information
-   - NAME - Name of the model
-   - ID - Unique identifier from ollama
-   - ARCH - Architecture of the model (e.g., qwen2, qwen3, etc.)
-   - PARAMS - Number of parameters (e.g., 7B, 13B, 70B)
-   - QUANT - Quantization type (e.g., Q4_K_M, Q8_0, F16)
-   - DISK - Disk size of the model
-   - CTX(MAX) - Maximum context length of the model
-   - CTX(USED) - measured size of the context with current settings
-   - VRAM - measured VRAM/RAM usage with current settings
-   - PROCESSOR - measured model fit into GPU or CPU (eg. 100% GPU, 64%/36% CPU/GPU)
-- Regex filtering
-- Sort by column: `--sort NAME|ARCH|PARAMS|QUANT|DISK|CTX|VRAM|PROCESSOR` (numeric-aware for PARAMS, DISK, CTX, VRAM); `--reverse` for descending order
-- Quick mode for fast limited output (excluding CTX(USED), VRAM, PROCESSOR)
-- Caching for improved performance
-- Interactive UI with animations for progress
-- Exportable to CSV format
+- Regex filtering on the model name
+- Sort by column: `--sort NAME|ARCH|PARAMS|QUANT|DISK|CTX|VRAM|PROCESSOR`,
+  unit-aware so `307.58M` sorts below `4.3B`; `--reverse` to invert. With no
+  `--sort` the order matches `ollama ls`, newest first.
+- Per-server caching, so measurements from one host are never shown for another
+- Interactive in-place table with progress animation, which falls back to plain
+  output automatically when the table does not fit the window or output is
+  redirected
+- `--quick` skips loading but still reports cached and already-resident values
 
 ```bash
 USAGE:
   ./ollama_ls_details.sh [OPTIONS] [PATTERN]
 
 OPTIONS:
-  -p, --pattern <regex>   Filter models by a regular expression.
-  -s, --sort <COLUMN>     Sort by column: NAME, ARCH, PARAMS, QUANT, DISK, CTX, VRAM, PROCESSOR.
-  --reverse               Reverse sort order (default: ascending).
-  --quick                 Quick mode. Skips the slow VRAM/PROCESSOR loading.
-  --no-progress           Disable the interactive UI and animations.
-  --no-cache              Force a fresh run, ignoring and not writing to the cache.
+  -p, --pattern <regex>   Filter models by extended regular expression.
+  -s, --sort <COLUMN>     Sort by column: NAME, ARCH, PARAMS, QUANT, DISK, CTX,
+                          VRAM, PROCESSOR. Default order is newest first.
+  --reverse               Reverse the sort order.
+  --quick                 Skip loading models. Cached and already-resident
+                          values are still shown.
+  --timeout <seconds>     Maximum time to wait for one model to load (300).
+  --no-progress           Disable the interactive display and animations.
+  --no-cache              Ignore the cache and do not write to it.
+  --prune-cache           Remove entries for models no longer installed, exit.
+  --clear-cache           Delete the cache for this server, then exit.
   -h, --help              Display this help menu and exit.
 
 ARGUMENTS:
-  [PATTERN]               (Optional) A regex pattern to filter models.
+  [PATTERN]               (Optional) Same as --pattern.
 ```
 
+### Measuring on a Shared Server
+
+VRAM, CTX(USED) and PROCESSOR are properties of a *loaded* model, so obtaining
+them means loading it, and the numbers reflect the state of the whole server,
+including whatever other users are doing.
+
+The script is built to be a considerate neighbour:
+
+- A model that is already resident is **observed**, never reloaded or evicted.
+- Models this run loads are released on interrupt; models it did not load are
+  left alone.
+- On a busy GPU a model may land partly on the CPU, so PROCESSOR and VRAM can
+  legitimately differ between runs. The AGE column tells you how stale a cached
+  number is.
+- Models may appear or disappear between runs as other users add or remove them.
+
 ## Requirements
-- Linux operating system
+
+- Linux, and a Bash shell (5.x)
 - Ollama installed and configured
-- Bash shell
+- `curl` and `jq`, used for all API access
+- `tput` (from `ncurses-bin`) for the interactive display; without a terminal
+  the scripts fall back to plain output automatically
 
 ## Installation
 
@@ -104,18 +203,63 @@ ARGUMENTS:
 
 ### Managing a Remote Ollama Server
 
-By default, these tools connect to your local Ollama instance. To manage a remote Ollama server:
+By default, these tools connect to your local Ollama instance. To manage a
+remote Ollama server:
 
 ```bash
 export OLLAMA_HOST="http://your-remote-server:11434"
 ```
 
+`OLLAMA_HOST` is accepted as `host`, `host:port`, or `scheme://host:port`; port
+11434 is assumed when none is given.
+
+### Authenticating Against a Proxy (auth.sh)
+
+Some deployments put Ollama behind a proxy that leaves reads open but protects
+mutating operations such as pull, create and delete, granting a temporary IP
+whitelist instead of using per-request tokens. `auth.sh` requests that
+whitelist; because it lasts several hours, running it once per working day is
+enough.
+
+```bash
+./auth.sh            # request the whitelist
+./auth.sh --status   # report whether privileged operations are permitted
+```
+
+The key is **never** stored in the script. It is read from the first of:
+
+1. `$OLLAMA_PROXY_KEY`
+2. `${XDG_CONFIG_HOME:-$HOME/.config}/ollama-admin-tools/proxy_key`
+3. `.ollama_proxy_key` next to the scripts
+
+Create the file and restrict it; both filenames are in `.gitignore`:
+
+```bash
+printf '%s\n' 'YOUR_KEY' > .ollama_proxy_key
+chmod 600 .ollama_proxy_key
+```
+
+To rotate the key, edit that file. Nothing else needs to change.
+
+The key is sent to the server on `curl`'s standard input, never as a
+command-line argument, because the process list is readable by every user on a
+shared machine. `ollama_update_all.sh` and `ollama_set_ctx.sh` authenticate once
+at startup when a key is configured; the read-only tools never do.
+
 ### Updating All Models
 
-To check and update all your installed models to their latest versions (including custom models by base detection):
+Preview first — this shows the base model each local-only model would be rebuilt
+from, without changing anything:
+
+```bash
+./ollama_update_all.sh --dry-run
+```
+
+Then run it:
 
 ```bash
 ./ollama_update_all.sh
+./ollama_update_all.sh -y -p '^gemma3'   # unattended, gemma3 models only
 ```
 
 ### Managing Context Window Sizes
@@ -177,11 +321,32 @@ Or create copies with new auto named models:
 
 ### Scenario: Regular Model Updates
 
-Add to your crontab for weekly updates:
+Unattended updates need care. The original example chained `ollama_update_all.sh`
+into `ollama_set_ctx.sh -y -m 32k -a`, which creates a new auto-named model for
+every installed model on every run, and does so without anyone watching.
 
-```bash
-0 2 * * 0 /path/to/ollama_update_all.sh > /path/to/update_log.txt 2>&1 && /path/to/ollama_set_ctx.sh -y -m 32k -a >> /path/to/update_log.txt 2>&1
+Start by logging a dry run, so you can see what a real run would do:
+
+```cron
+0 2 * * 0 cd /path/to/ollama_admin_tools && ./ollama_update_all.sh --dry-run >> update_log.txt 2>&1
 ```
+
+Once the output looks right, narrow the scope with a pattern and keep the two
+operations separate:
+
+```cron
+0 2 * * 0 cd /path/to/ollama_admin_tools && ./ollama_update_all.sh -y -p '^(gemma3|qwen3)' >> update_log.txt 2>&1
+```
+
+Notes for scheduled runs:
+
+- Pass `-y`. Without a terminal to prompt at, the scripts exit with an error
+  rather than silently doing nothing or silently proceeding.
+- `cron` gets a minimal environment, so set `OLLAMA_HOST` in the crontab if you
+  target a remote server.
+- Behind a proxy, add `./auth.sh &&` in front, since the whitelist will have
+  expired overnight.
+- Check the exit code: 4 means some models failed while others succeeded.
 
 ## Contributing
 
