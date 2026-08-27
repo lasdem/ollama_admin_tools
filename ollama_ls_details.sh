@@ -9,8 +9,8 @@
 #
 # All model data is read from the Ollama HTTP API. Static metadata comes from a
 # single /api/tags request; VRAM and in-use context are measured by loading a
-# model via /api/generate with an empty prompt (which generates no tokens) and
-# then reading /api/ps.
+# model via /api/generate with an empty prompt (which generates no tokens), or
+# via /api/embed for embedding models, and then reading /api/ps.
 #
 # On a shared server the measurable values reflect the whole server's state, so
 # a model already resident is reported as observed rather than measured, and is
@@ -60,9 +60,15 @@ ARGUMENTS:
   [PATTERN]               (Optional) Same as --pattern.
 
 COLUMNS:
-  CTX(USED), VRAM and PROCESSOR are colour-coded by origin: measured by this
-  run, observed as already loaded, or restored from cache. AGE gives the age of
-  a cached measurement.
+  CTX(USED), VRAM and PROCESSOR are colour-coded by origin: green for measured
+  by this run, yellow for a model that was already loaded on the server, dim for
+  values restored from cache and red where the measurement failed. A key for the
+  origins present is printed below the table. AGE gives the age of a cached
+  measurement.
+
+  A yellow row is not an error. It means the model was already resident, so its
+  context and VRAM reflect whoever loaded it rather than this run's defaults,
+  and the script leaves it untouched instead of evicting it.
 
 EXIT CODES:
   0 success, 1 usage error, 2 missing dependency, 3 server unreachable,
@@ -135,6 +141,24 @@ RENDER_FIRST_CALL=true
 LOAD_PID=""
 FAILED_COUNT=0
 
+# --- Loading ----------------------------------------------------------------
+# Brings a model into memory without producing any output, or releases it when
+# keep_alive is 0. Embedding models have no completion capability and answer
+# /api/generate with HTTP 400, so they are loaded through /api/embed instead.
+# Only that one status is retried: a timeout or transport error must not be
+# spent a second time.
+request_load() {
+    local name="$1" keep_alive="$2"
+    if api_post /api/generate "$(printf '%s' "$name" | jq -Rc --arg ka "$keep_alive" \
+        '{model: ., prompt: "", keep_alive: $ka, stream: false}')" > /dev/null 2>&1
+    then
+        return 0
+    fi
+    [[ "$API_STATUS" == "400" ]] || return 1
+    api_post /api/embed "$(printf '%s' "$name" | jq -Rc --arg ka "$keep_alive" \
+        '{model: ., input: "", keep_alive: $ka}')" > /dev/null 2>&1
+}
+
 # --- Cleanup and interrupt handling ---
 restore_terminal() {
     if [[ "${OLLAMA_TTY:-false}" == true ]]; then
@@ -175,9 +199,7 @@ on_interrupt() {
         printf 'Releasing %d model(s) loaded by this run...\n' "${#self_loaded[@]}"
         local m
         for m in "${self_loaded[@]}"; do
-            api_post /api/generate \
-                "$(printf '%s' "$m" | jq -Rc '{model: ., prompt: "", keep_alive: 0, stream: false}')" \
-                > /dev/null 2>&1 || true
+            request_load "$m" 0 || true
         done
     fi
     restore_terminal
@@ -362,6 +384,9 @@ print_row() {
     disk=$(human_bytes "${disk_bytes[$i]}")
     if [[ "${load_sources[$i]}" == "pending" ]]; then
         used="-"; vram="-"; proc="-"
+    elif [[ "${load_sources[$i]}" == "failed" ]]; then
+        # Nothing was measured, so the zero byte counter is not a reading.
+        used="?"; vram="?"; proc="unavailable"
     else
         used="${used_contexts[$i]}"
         vram=$(human_bytes "${vram_bytes[$i]}")
@@ -378,6 +403,31 @@ print_row() {
         "$colour" "$vram" "$RESET" \
         "$colour" "$proc" "$RESET" \
         "$colour" "$age" "$RESET"
+}
+
+# The three measured columns are colour coded by where their values came from.
+# Without a key the yellow of an already-resident model reads like a warning,
+# so name every origin that actually occurs in the table.
+print_legend() {
+    [[ "${OLLAMA_TTY:-false}" == true ]] || return 0
+
+    local -A seen=()
+    local i
+    for i in "${!names[@]}"; do seen["${load_sources[$i]}"]=1; done
+
+    local -a parts=()
+    [[ -n "${seen[measured]:-}" ]] && parts+=("${GREEN}measured now${RESET}")
+    [[ -n "${seen[observed]:-}" ]] && parts+=("${YELLOW}already loaded on the server${RESET}")
+    [[ -n "${seen[cached]:-}" ]]   && parts+=("${DIM}from cache${RESET}")
+    [[ -n "${seen[failed]:-}" ]]   && parts+=("${RED}could not be measured${RESET}")
+    [[ -n "${seen[pending]:-}" ]]  && parts+=("- not measured")
+    (( ${#parts[@]} > 0 )) || return 0
+
+    local line="" p
+    for p in "${parts[@]}"; do
+        line+="${line:+   }${p}"
+    done
+    printf 'CTX(USED), VRAM and PROCESSOR: %s\n' "$line"
 }
 
 render_table() {
@@ -680,11 +730,7 @@ if ! $QUICK_MODE; then
             tput hpa "$USED_CTX_COL_POS"
         fi
 
-        payload=$(printf '%s' "$name" | jq -Rc \
-            --arg ka "$KEEPALIVE_DURATION" \
-            '{model: ., prompt: "", keep_alive: $ka, stream: false}')
-
-        api_post /api/generate "$payload" > /dev/null 2>&1 &
+        request_load "$name" "$KEEPALIVE_DURATION" &
         LOAD_PID=$!
         if $INTERACTIVE_MODE; then
             aligned_spinners "$LOAD_PID" "$USED_CTX_COL_POS" "$VRAM_COL_POS" "$PROC_COL_POS"
@@ -743,6 +789,7 @@ else
     for i in "${resolved_indices[@]}"; do print_row "$i"; done
     for i in "${pending_indices[@]}"; do print_row "$i"; done
 fi
+print_legend
 
 if (( FAILED_COUNT > 0 )); then
     printf '%d model(s) could not be measured.\n' "$FAILED_COUNT" >&2

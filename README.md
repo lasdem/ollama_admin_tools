@@ -126,8 +126,17 @@ placement. Static metadata comes from a single API request, so listing is fast.
 | AGE | How old the displayed measurement is |
 
 CTX(USED), VRAM and PROCESSOR require the model to be loaded, so they are
-colour-coded by origin: **measured** by this run, **observed** because the model
-was already resident, or restored from **cache**.
+colour-coded by origin, with a key printed below the table:
+
+| Colour | Origin |
+| --- | --- |
+| Green | Measured by this run |
+| Yellow | Already loaded on the server, so reported without touching it |
+| Dim | Restored from cache; AGE says how old |
+| Red | Could not be measured |
+
+Yellow is not a warning. It marks numbers that belong to whoever loaded the
+model, so the context and VRAM reflect their settings rather than this run's.
 
 **Features:**
 - Regex filtering on the model name
@@ -166,7 +175,10 @@ ARGUMENTS:
 
 VRAM, CTX(USED) and PROCESSOR are properties of a *loaded* model, so obtaining
 them means loading it, and the numbers reflect the state of the whole server,
-including whatever other users are doing.
+including whatever other users are doing. Loading is done with an empty prompt
+through `/api/generate`, or through `/api/embed` for embedding models, which
+have no completion capability and reject `/api/generate`. Either way no tokens
+are generated.
 
 The script is built to be a considerate neighbour:
 
